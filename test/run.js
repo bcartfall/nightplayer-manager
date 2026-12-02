@@ -76,8 +76,8 @@ try {
   const first = await r.json();
   assert.match(first.uuid, /^[0-9a-f-]{36}$/);
   assert.equal(first.existing, false);
-  assert.equal(first.links.events, `/api/videos/${first.uuid}/events`);
-  ok('POST /api/download -> 202 with uuid and events link');
+  assert.equal(first.links.events, undefined, 'no per-video events link any more');
+  ok('POST /api/download -> 202 with uuid');
 
   // Duplicate while in flight (different URL spelling of the same video)
   r = await post('/api/download', { url: 'https://youtu.be/dQw4w9WgXcQ' });
@@ -95,14 +95,16 @@ try {
   ok('stream before completion -> 409');
 
   // ---------- SSE ----------
-  r = await fetch(`${gw}/api/videos/${first.uuid}/events`);
+  assert.equal((await fetch(`${gw}/api/videos/${first.uuid}/events`)).status, 404, 'per-video endpoint is gone');
+  r = await fetch(`${gw}/api/events`);
   assert.equal(r.status, 200);
   assert.match(r.headers.get('content-type'), /text\/event-stream/);
   const events = [];
   const reader = r.body.getReader();
   const dec = new TextDecoder();
   let buf = '';
-  outer: for (;;) {
+  // No early break: the server must close the stream itself once nothing is downloading.
+  for (;;) {
     const { value, done } = await reader.read();
     if (done) break;
     buf += dec.decode(value, { stream: true });
@@ -113,15 +115,22 @@ try {
       const ev = /^event: (.+)$/m.exec(block)?.[1];
       const data = /^data: (.+)$/m.exec(block)?.[1];
       if (ev && data) events.push({ ev, data: JSON.parse(data) });
-      if (ev === 'done') break outer;
     }
   }
-  const percents = events.filter((e) => e.ev === 'progress').map((e) => e.data.percent);
+  const mine = events.filter((e) => e.data.uuid === first.uuid);
+  const percents = mine.filter((e) => e.ev === 'progress').map((e) => e.data.percent);
   assert.ok(percents.length >= 2, 'got several progress events');
   assert.deepEqual([...percents].sort((a, b) => a - b), percents, 'progress is monotonic');
-  assert.equal(events.at(-1).ev, 'done');
-  assert.equal(events.at(-1).data.status, 'finished');
-  ok(`SSE streamed ${percents.length} progress events then done (${percents.join(',')})`);
+  assert.equal(mine.at(-1).ev, 'done');
+  assert.equal(mine.at(-1).data.status, 'finished');
+  assert.equal(events.at(-1).ev, 'idle', 'server says idle, then closes the stream');
+  ok(`SSE streamed ${percents.length} progress events, done, idle, then the server closed it (${percents.join(',')})`);
+
+  // Nothing is downloading now: the stream ends right away.
+  r = await fetch(`${gw}/api/events`);
+  assert.equal(r.status, 200);
+  assert.match(await r.text(), /event: idle/);
+  ok('SSE with no active downloads sends idle and disconnects');
 
   // ---------- GET /api/videos/:uuid ----------
   r = await fetch(`${gw}/api/videos/${first.uuid}`);
@@ -131,7 +140,6 @@ try {
   assert.ok(info.title);
   assert.equal(info.description, 'A mock description');
   assert.equal(info.links.stream, `/api/videos/${first.uuid}/stream`);
-  assert.equal(info.links.events, null);
   assert.equal(info.links.storyboard, null, 'random bytes are not a video, so no storyboard');
   assert.equal((await fetch(`${gw}/api/videos/${first.uuid}/storyboard`)).status, 404);
   assert.equal(info.fileSize, 1_048_576);

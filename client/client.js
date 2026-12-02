@@ -4,7 +4,7 @@
  * machine that can reach it) and only talks to the public HTTP API:
  *
  *   POST /api/download            ask the gateway to fetch a video with yt-dlp
- *   GET  /api/videos/:id/events   follow progress (Server-Sent Events)
+ *   GET  /api/events              follow progress of all active downloads (Server-Sent Events)
  *   GET  /api/videos/:id/stream   download the finished file to this machine
  *   DELETE /api/videos/:id        (optional) clean up on the server
  *
@@ -94,12 +94,16 @@ async function* sse(res) {
 
 /** Follow a download until it reaches a final state. Returns the last snapshot. */
 async function waitUntilDone(video) {
-  if (!video.links.events) return video; // already finished (or failed)
-  const res = await fetch(BASE + video.links.events, { headers: { accept: 'text/event-stream' } });
+  if (video.status !== 'queued' && video.status !== 'downloading') return video; // already finished (or failed)
+  // /api/events carries every active download; only ours is of interest. The server closes
+  // the stream when nothing is downloading any more.
+  const res = await fetch(BASE + '/api/events', { headers: { accept: 'text/event-stream' } });
   if (!res.ok) throw new ApiError(res, null);
 
   let last = video;
+  let finalState = false;
   for await (const [event, v] of sse(res)) {
+    if (v.uuid !== video.uuid) continue;
     if (event === 'deleted') throw new Error('The video was deleted on the server while waiting');
     last = v;
     if (v.title && !waitUntilDone.titleShown) { waitUntilDone.titleShown = true; if (tty) process.stdout.write('\n'); log(`  title: ${v.title}`); }
@@ -108,9 +112,12 @@ async function waitUntilDone(video) {
         `${v.speed ? fmtBytes(v.speed) + '/s' : '–'}  eta ${fmtEta(v.eta)}`,
       v.percent ?? 0,
     );
-    if (event === 'done') break;
+    if (event === 'done') { finalState = true; break; }
   }
   endProgress();
+  if (!finalState) { // stream ended without our `done` (it had already finished): ask for the final state
+    last = (await api('GET', video.links.self)).body;
+  }
   return last;
 }
 

@@ -178,15 +178,16 @@ async function main() {
   check('flagged as existing, no second download', dup.body?.existing === true && dup.res.status === 200);
 
   // 4 -----------------------------------------------------------------
-  step('Live progress  ·  GET /api/videos/{uuid}/events  (Server-Sent Events)');
+  step('Live progress  ·  GET /api/events  (Server-Sent Events for all active downloads)');
   let last = video;
-  if (video.status !== 'finished' && video.links?.events) {
-    const sse = await api('GET', video.links.events, { raw: true, headers: { accept: 'text/event-stream' } });
+  if (video.status === 'queued' || video.status === 'downloading') {
+    const sse = await api('GET', '/api/events', { raw: true, headers: { accept: 'text/event-stream' } });
     check('SSE connected', sse.res.ok && /event-stream/.test(sse.res.headers.get('content-type') || ''), sse.res.headers.get('content-type'));
     let count = 0;
     let lastLogged = -1;
     const t0 = performance.now();
     await readSse(sse.res, (ev, v) => {
+      if (v.uuid !== uuid) return true; // another video, or the final `idle`
       if (ev === 'deleted') return false;
       count++;
       last = v;

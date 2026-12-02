@@ -10,7 +10,7 @@ import { createStatic } from './static.js';
 import { storyboardPath } from './storyboard.js';
 import { parseVideoUrl } from './urls.js';
 import { isInside } from './paths.js';
-import { ACTIVE, TERMINAL, view } from './view.js';
+import { ACTIVE, view } from './view.js';
 import { log } from './log.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -62,6 +62,7 @@ export function createServer({ config, db, plugin, hub, tracker, media }) {
     try {
       const { externalId } = await plugin.add(canonicalUrl);
       const next = db.update(row.uuid, { external_id: externalId });
+      hub.emit(row.uuid, 'progress', view(next)); // let /api/events listeners see it right away
       tracker.kick();
 
       // Title/description right away, without waiting for the first progress poll.
@@ -150,22 +151,29 @@ export function createServer({ config, db, plugin, hub, tracker, media }) {
     sendJson(res, 200, { deleted: true, uuid: row.uuid, warnings });
   });
 
-  // GET /api/videos/:uuid/events  (Server-Sent Events)
-  router.add('GET', '/api/videos/:uuid/events', async ({ req, res, params }) => {
-    const row = mustGet(params.uuid);
+  // GET /api/events  (Server-Sent Events for every active download)
+  // Sends the current state of each queued/downloading video, then live changes. Finished,
+  // failed and cancelled videos are not streamed (only their single `done`). The stream
+  // is closed by the server, after an `idle` event, once no download is active any more.
+  router.add('GET', '/api/events', async ({ res }) => {
     const sse = openSse(res, cors);
-
-    sse.send('progress', view(row));
-    if (TERMINAL.has(row.status)) {
-      sse.send('done', view(row));
+    const active = db.listActive();
+    if (active.length === 0) {
+      sse.send('idle', {});
       return sse.end();
     }
 
-    const unsubscribe = hub.subscribe(row.uuid, (event, data) => {
+    const unsubscribe = hub.subscribe((uuid, event, data) => {
+      if (event === 'progress' && !ACTIVE.has(data.status)) return; // e.g. thumbnail added after finishing
       sse.send(event, data);
-      if (event === 'done' || event === 'deleted') sse.end();
+      if ((event === 'done' || event === 'deleted') && db.listActive().length === 0) {
+        sse.send('idle', {});
+        sse.end();
+      }
     });
     sse.onClose(unsubscribe);
+
+    for (const row of active) sse.send('progress', view(row));
   });
 
   // GET|HEAD /api/videos/:uuid/stream  (Range-capable)

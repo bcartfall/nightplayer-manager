@@ -4,17 +4,16 @@ import { api, url } from './api.js';
 /**
  * Single source of truth for the UI.
  *  - GET /api/videos is polled to discover downloads and to reconcile state.
- *  - Each running download also gets a Server-Sent Events stream (links.events) for live progress.
- *    Browsers allow only ~6 HTTP/1.1 connections per origin, so at most MAX_STREAMS are opened;
- *    the rest are covered by the faster poll.
+ *  - While anything is downloading, one Server-Sent Events stream (/api/events) carries live
+ *    progress for all running downloads. The server closes it (after an `idle` event) when
+ *    nothing is downloading any more; the poll reopens it when a new download shows up.
  */
-const MAX_STREAMS = 4;
 
 export const videos = reactive({}); // uuid -> view JSON from the API
-export const live = reactive({}); // uuid -> true while its event stream is open
+export const live = reactive({}); // uuid -> true while the event stream is open and covers it
 export const status = reactive({ loaded: false, offline: false });
 
-const streams = new Map(); // uuid -> EventSource
+let stream = null; // EventSource for /api/events
 let timer = null;
 let started = false;
 
@@ -34,34 +33,42 @@ function merge(v) {
 
 function drop(uuid) {
   delete videos[uuid];
-  closeStream(uuid);
-}
-
-function closeStream(uuid) {
-  streams.get(uuid)?.close();
-  streams.delete(uuid);
   delete live[uuid];
 }
 
-function openStream(v) {
-  const es = new EventSource(url(v.links.events));
-  streams.set(v.uuid, es);
-  es.onopen = () => { live[v.uuid] = true; };
-  es.onerror = () => { delete live[v.uuid]; }; // the browser reconnects by itself
-  es.addEventListener('progress', (e) => merge(JSON.parse(e.data)));
+function clearLive() {
+  for (const uuid of Object.keys(live)) delete live[uuid];
+}
+
+function closeStream() {
+  stream?.close();
+  stream = null;
+  clearLive();
+}
+
+function openStream() {
+  const es = new EventSource(url('/api/events'));
+  stream = es;
+  es.onopen = () => { for (const v of active.value) live[v.uuid] = true; };
+  es.onerror = () => clearLive(); // the browser reconnects by itself
+  es.addEventListener('progress', (e) => {
+    const v = JSON.parse(e.data);
+    merge(v);
+    live[v.uuid] = true;
+  });
   es.addEventListener('done', (e) => {
-    merge(JSON.parse(e.data));
-    closeStream(v.uuid);
+    const v = JSON.parse(e.data);
+    merge(v);
+    delete live[v.uuid];
     refresh(); // pick up the thumbnail/duration/storyboard added after completion
   });
-  es.addEventListener('deleted', () => drop(v.uuid));
+  es.addEventListener('deleted', (e) => drop(JSON.parse(e.data).uuid));
+  es.addEventListener('idle', () => { if (stream === es) closeStream(); }); // server is done; don't auto-reconnect
 }
 
 function syncStreams() {
-  const wanted = active.value.filter((v) => v.links.events).slice(0, MAX_STREAMS);
-  const ids = new Set(wanted.map((v) => v.uuid));
-  for (const uuid of [...streams.keys()]) if (!ids.has(uuid)) closeStream(uuid);
-  for (const v of wanted) if (!streams.has(v.uuid)) openStream(v);
+  if (active.value.length > 0) { if (!stream) openStream(); }
+  else if (stream) closeStream();
 }
 
 export async function refresh() {

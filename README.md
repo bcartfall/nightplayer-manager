@@ -19,7 +19,7 @@ cd ui && npm install && npm run build     # then open http://localhost:3001/
 cd ui && npm run dev                      # hot reload on :5173, proxies /api to http://localhost:3001 (VITE_PROXY to change)
 ```
 
-* **Downloads** – add a link; every running download is a card in a grid with thumbnail, title, description, length and live progress, speed and ETA over its `links.events` stream. The thumbnail turns from grey to colour as the download advances. At most four event streams are open at once (browsers allow ~6 HTTP/1.1 connections per origin); the rest are covered by a 2 s poll of `GET /api/videos`.
+* **Downloads** – add a link; every running download is a card in a grid with thumbnail, title, description, length and live progress, speed and ETA over a single `GET /api/events` stream shared by all running downloads (the server closes it when nothing is downloading; the UI reopens it when a new download starts). The thumbnail turns from grey to colour as the download advances. A 2 s poll of `GET /api/videos` reconciles state.
 * **Library** – finished downloads in a grid with search, play, delete and a jump to the storyboard.
 * **SBB viewer** – drop an `.sbb` file or pick one from the library. Shows header fields, index, health checks, a scrubber that previews every stored image with its timestamp, and a sheet browser. Parsing happens in the browser.
 
@@ -65,7 +65,7 @@ Accepts a single YouTube video (watch, youtu.be, shorts, live, embed) or a Twitc
   "status": "queued",
   "percent": 0,
   "title": null,
-  "links": { "self": "/api/videos/6f0c…", "stream": null, "events": "/api/videos/6f0c…/events" }
+  "links": { "self": "/api/videos/6f0c…", "stream": null }
 }
 ```
 
@@ -76,14 +76,17 @@ Accepts a single YouTube video (watch, youtu.be, shorts, live, embed) or a Twitc
 The video's thumbnail, stored in the database (`404` if none). It comes from the thumbnail URL yt-dlp/YTPTube reports, or, once the video is finished, from an image next to the file or a frame grabbed with ffmpeg. `links.thumbnail` is `null` until it exists.
 
 ### `GET /api/videos/{uuid}`
-Title, description, `duration` (s), `status` (`queued | downloading | finished | error | cancelled`), `percent`, `speed` (bytes/s), `eta` (s), `error`, `fileSize`. `links.events` is present while downloading, `links.stream` once finished. `links.storyboard` is `/api/videos/{uuid}/storyboard` once the storyboard file exists, otherwise `null` (see below).
+Title, description, `duration` (s), `status` (`queued | downloading | finished | error | cancelled`), `percent`, `speed` (bytes/s), `eta` (s), `error`, `fileSize`. `links.stream` is present once finished. `links.storyboard` is `/api/videos/{uuid}/storyboard` once the storyboard file exists, otherwise `null` (see below).
 
-### `GET /api/videos/{uuid}/events` (Server-Sent Events)
-Sends a `progress` event immediately and on every change (payload = the same JSON as above), then a `done` event (finished / error / cancelled) and closes. `deleted` is sent if the video is deleted meanwhile.
+### `GET /api/events` (Server-Sent Events)
+One stream for all currently active (`queued` / `downloading`) videos. On connect it sends a `progress` event for each active video, then another one on every change (payload = the same JSON as `GET /api/videos/{uuid}`, so use `uuid` to tell videos apart). When a video ends (finished / error / cancelled) a `done` event is sent for it and it is not streamed any more; `deleted` (`{ "uuid": ... }`) is sent if a video is deleted meanwhile. Videos that are not downloading never produce `progress` events.
+
+When no download is active any more (or none is when you connect) the server sends `idle` and closes the stream. Close your `EventSource` on `idle`, otherwise the browser reconnects after 3 s; reconnect when you start a new download.
 ```js
-const es = new EventSource(`/api/videos/${uuid}/events`);
-es.addEventListener('progress', (e) => console.log(JSON.parse(e.data).percent));
-es.addEventListener('done', () => es.close());
+const es = new EventSource('/api/events');
+es.addEventListener('progress', (e) => { const v = JSON.parse(e.data); console.log(v.uuid, v.percent); });
+es.addEventListener('done', (e) => console.log('finished:', JSON.parse(e.data).uuid));
+es.addEventListener('idle', () => es.close());
 ```
 
 ### `GET /api/videos/{uuid}/stream`
